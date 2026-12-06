@@ -1,53 +1,66 @@
-import { Body, Controller, Get, Param, Post, Req, UseGuards } from "@nestjs/common";
-import { EmailRequest, EmailRequestDto } from "src/entities/emailRequest.entity";
-import { Sender } from "src/entities/sender.entity";
-import { Template } from "src/entities/template.entity";
-import { AuthGuard } from "src/services/auth.guard";
-import { EmailService } from "src/services/email.service";
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from "@nestjs/common";
+import { ApiBearerAuth, ApiQuery, ApiTags } from "@nestjs/swagger";
+import { OrgId, Requires } from "../auth/context";
+import { Privilege } from "../auth/privileges";
+import { EmailPriority, EmailRequest, EmailRequestDto, EmailStatus } from "../entities/emailRequest.entity";
+import { Sender } from "../entities/sender.entity";
+import { Template } from "../entities/template.entity";
+import { findOwned } from "../lib/owned";
+import { EmailService } from "../services/email.service";
 
+const MAX_PAGE = 200;
+
+@ApiTags('emails')
+@ApiBearerAuth()
 @Controller("emails")
 export class EmailController {
 
     constructor(private readonly emails: EmailService) {}
 
     @Get()
-    @UseGuards(AuthGuard)
-    public async getEmails() {
-        return await EmailRequest.find();
+    @Requires(Privilege.View)
+    @ApiQuery({name: 'status', enum: EmailStatus, required: false})
+    @ApiQuery({name: 'limit', required: false})
+    @ApiQuery({name: 'offset', required: false})
+    public async getEmails(@OrgId() organizationId: string, @Query('status') status?: string, @Query('limit') limit?: string, @Query('offset') offset?: string) {
+        return await EmailRequest.find({
+            where: {organizationId, ...(Object.values(EmailStatus).includes(status as EmailStatus) ? {status: status as EmailStatus} : {})},
+            relations: {sender: {domain: true}},
+            order: {createdAt: 'DESC'},
+            take: Math.min(Math.max(parseInt(limit ?? '50', 10) || 50, 1), MAX_PAGE),
+            skip: Math.max(parseInt(offset ?? '0', 10) || 0, 0),
+        });
     }
 
     @Get(":id")
-    @UseGuards(AuthGuard)
-    public async getEmail(@Param("id") id: string) {
-        return await EmailRequest.findOne({
-            where: {
-                id,
-            },
-            relations: ['sender']
-        })
+    @Requires(Privilege.View)
+    public async getEmail(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string) {
+        return await findOwned(EmailRequest, organizationId, id, {sender: {domain: true}});
     }
 
     @Post()
-    @UseGuards(AuthGuard)
-    public async sendEmail(@Body() req: EmailRequestDto, @Req() request) {
-        const sender = await Sender.findOneOrFail(req.senderId, {relations: ['domain']});
-        const template = await Template.findOneOrFail(req.templateId);
-        let email = new EmailRequest();
-        email.body = this.emails.load(this.emails.compile(template.body), req.context);
-        email.priority = req.priority;
-        email.subject = req.subject;
-        email.to = req.to; 
-        email.cc = req.cc;
-        email.bcc = req.bcc;
-        email.sender = sender;
-        email = await email.save();
+    @Requires(Privilege.Send)
+    public async sendEmail(@OrgId() organizationId: string, @Body() req: EmailRequestDto) {
+        const sender = await findOwned(Sender, organizationId, req.senderId, {domain: true});
+        const template = await findOwned(Template, organizationId, req.templateId);
 
-        const baseUrl = request.protocol+"://"+request.headers.host;
+        const email = EmailRequest.create({
+            organizationId,
+            sender,
+            subject: req.subject,
+            to: this.emails.parseRecipients('to', req.to, true),
+            cc: this.emails.parseRecipients('cc', req.cc),
+            bcc: this.emails.parseRecipients('bcc', req.bcc),
+            priority: req.priority ?? EmailPriority.Normal,
+            status: EmailStatus.Pending,
+            attempts: 0,
+            body: this.emails.render(template.body, req.context ?? {}),
+        });
+        await email.save();
 
-        email.body += `<img src='${baseUrl}/tracking/${email.id}' />`;
+        email.body += this.emails.trackingPixel(email.id);
+        await email.save();
 
-        email = await email.save();
-
-        return await EmailRequest.findOneOrFail(email.id);
+        return email;
     }
 }

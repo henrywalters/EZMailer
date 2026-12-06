@@ -1,63 +1,64 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, UseGuards } from "@nestjs/common";
-import { Domain } from "src/entities/domain.entity";
-import { EmailRequest } from "src/entities/emailRequest.entity";
-import { Sender, SenderDto } from "src/entities/sender.entity";
-import { AuthGuard } from "src/services/auth.guard";
+import { Body, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Put } from "@nestjs/common";
+import { ApiBearerAuth, ApiTags } from "@nestjs/swagger";
+import { OrgId, Requires } from "../auth/context";
+import { Privilege } from "../auth/privileges";
+import { Domain } from "../entities/domain.entity";
+import { EmailRequest } from "../entities/emailRequest.entity";
+import { Sender, SenderDto } from "../entities/sender.entity";
+import { SmtpAccount } from "../entities/smtpAccount.entity";
+import { findOwned } from "../lib/owned";
 
+@ApiTags('senders')
+@ApiBearerAuth()
 @Controller("senders")
 export class SenderController {
+
+    private async apply(organizationId: string, sender: Sender, req: SenderDto) {
+        sender.domain = await findOwned(Domain, organizationId, req.domainId);
+        sender.smtpAccount = req.smtpAccountId ? await findOwned(SmtpAccount, organizationId, req.smtpAccountId) : null;
+        sender.name = req.name ?? '';
+        sender.email = req.email;
+        return await sender.save();
+    }
+
     @Get()
-    @UseGuards(AuthGuard)
-    public async getSenders() {
-        return await Sender.find({relations: ['domain']});
+    @Requires(Privilege.View)
+    public async getSenders(@OrgId() organizationId: string) {
+        return await Sender.find({where: {organizationId}, relations: {domain: true, smtpAccount: true}, order: {email: 'ASC'}});
     }
 
     @Get(":id")
-    @UseGuards(AuthGuard)
-    public async getSender(@Param("id") id: string) {
-        return await Sender.findOneOrFail(id, {relations: ['domain']});
+    @Requires(Privilege.View)
+    public async getSender(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string) {
+        return await findOwned(Sender, organizationId, id, {domain: true, smtpAccount: true});
     }
 
     @Get(":id/emails")
-    @UseGuards(AuthGuard)
-    public async getEmails(@Param("id") id: string) {
+    @Requires(Privilege.View)
+    public async getEmails(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string) {
         return await EmailRequest.find({
-            where: {
-                sender: {id}
-            },
-            relations: [
-                'sender',
-                'sender.domain',
-            ]
+            where: {organizationId, sender: {id}},
+            relations: {sender: {domain: true}},
+            order: {createdAt: 'DESC'},
+            take: 200,
         });
     }
 
     @Post()
-    @UseGuards(AuthGuard)
-    public async createSender(@Body() req: SenderDto) {
-        const sender = new Sender();
-        sender.domain = await Domain.findOneOrFail(req.domainId);
-        sender.name = req.name;
-        sender.email = req.email;
-        await sender.save();
-        return sender;
+    @Requires(Privilege.Manage)
+    public async createSender(@OrgId() organizationId: string, @Body() req: SenderDto) {
+        return await this.apply(organizationId, Sender.create({organizationId}), req);
     }
 
     @Put(":id")
-    @UseGuards(AuthGuard)
-    public async updateSender(@Param("id") id: string, @Body() req: SenderDto) {
-        const sender = await Sender.findOneOrFail(id);
-        sender.domain = await Domain.findOneOrFail(req.domainId);
-        sender.name = req.name;
-        sender.email = req.email;
-        await sender.save();
-        return sender;
+    @Requires(Privilege.Manage)
+    public async updateSender(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string, @Body() req: SenderDto) {
+        return await this.apply(organizationId, await findOwned(Sender, organizationId, id), req);
     }
 
     @Delete(":id")
-    @UseGuards(AuthGuard)
-    public async removeSender(@Param("id") id: string) {
-        const sender = await Sender.findOneOrFail(id);
-        await sender.remove();
+    @Requires(Privilege.Manage)
+    public async removeSender(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string) {
+        await (await findOwned(Sender, organizationId, id)).remove();
     }
 }

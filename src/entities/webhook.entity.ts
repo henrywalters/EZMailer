@@ -1,5 +1,6 @@
-import { IsIn, IsOptional, IsString, IsUrl } from "class-validator";
-import { BaseEntity, Column, CreateDateColumn, Entity, ManyToOne, PrimaryGeneratedColumn, UpdateDateColumn } from "typeorm";
+import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
+import { IsIn, IsOptional, IsUrl, IsUUID } from "class-validator";
+import { BaseEntity, Column, CreateDateColumn, Entity, Index, ManyToOne, PrimaryGeneratedColumn, UpdateDateColumn } from "typeorm";
 import { Domain } from "./domain.entity";
 import { Sender } from "./sender.entity";
 
@@ -9,26 +10,33 @@ export enum WebHookType {
 }
 
 export class WebHookDto {
-    @IsString()
-    @IsIn([WebHookType.EmailSent, WebHookType.EmailOpened])
+    @IsIn(Object.values(WebHookType))
+    @ApiProperty({enum: WebHookType})
     public type: WebHookType;
 
-    @IsUrl({ require_tld: false })
+    @IsUrl({require_tld: false, require_protocol: true, protocols: ['http', 'https']})
+    @ApiProperty()
     public endpoint: string;
 
-    @IsString()
+    @IsUUID()
     @IsOptional()
-    public domainId?: string;
+    @ApiPropertyOptional()
+    public domainId?: string | null;
 
-    @IsString()
+    @IsUUID()
     @IsOptional()
-    public senderId: string;
+    @ApiPropertyOptional()
+    public senderId?: string | null;
 }
 
 @Entity()
 export class WebHook extends BaseEntity {
     @PrimaryGeneratedColumn("uuid")
     public id: string;
+
+    @Index("IDX_web_hook_organizationId")
+    @Column({type: "varchar", length: 36})
+    public organizationId: string;
 
     @CreateDateColumn()
     public createdAt: Date;
@@ -42,11 +50,11 @@ export class WebHook extends BaseEntity {
     @Column()
     public endpoint: string;
 
-    @ManyToOne(type => Domain, {nullable: true})
-    public domain?: Domain;
+    @ManyToOne(() => Domain, {nullable: true, onDelete: "CASCADE"})
+    public domain?: Domain | null;
 
-    @ManyToOne(type => Sender, {nullable: true})
-    public sender?: Sender;
+    @ManyToOne(() => Sender, {nullable: true, onDelete: "CASCADE"})
+    public sender?: Sender | null;
 
     @Column({type: "bool", default: true})
     public active: boolean;

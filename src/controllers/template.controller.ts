@@ -1,73 +1,83 @@
-import { Body, Controller, Delete, Get, HttpException, Param, Post, Put, Query, UseGuards } from "@nestjs/common";
-import { Template, TemplateDto } from "src/entities/template.entity";
-import { AuthGuard } from "src/services/auth.guard";
+import { Body, ConflictException, Controller, Delete, Get, Param, ParseUUIDPipe, Post, Put } from "@nestjs/common";
+import { ApiBearerAuth, ApiProperty, ApiPropertyOptional, ApiTags } from "@nestjs/swagger";
+import { IsObject, IsOptional, IsString } from "class-validator";
+import { OrgId, Requires } from "../auth/context";
+import { Privilege } from "../auth/privileges";
+import { Template, TemplateBodyDto, TemplateDto } from "../entities/template.entity";
+import { findOwned } from "../lib/owned";
+import { EmailService } from "../services/email.service";
 
+class PreviewDto {
+    @IsString()
+    @ApiProperty()
+    public body: string;
+
+    @IsObject()
+    @IsOptional()
+    @ApiPropertyOptional()
+    public context?: Record<string, unknown>;
+}
+
+@ApiTags('templates')
+@ApiBearerAuth()
 @Controller("templates")
 export class TemplateController {
-    @Get()
-    @UseGuards(AuthGuard)
-    public async getTemplates() {
-        return await Template.find();
-    }   
 
-    @Get(":id")
-    @UseGuards(AuthGuard)
-    public async getTemplate(@Param("id") id: string) {
-        return await Template.findOneOrFail(id);
+    constructor(private readonly emails: EmailService) {}
+
+    @Get()
+    @Requires(Privilege.View)
+    public async getTemplates(@OrgId() organizationId: string) {
+        return await Template.find({where: {organizationId}, order: {name: 'ASC', version: 'DESC'}});
     }
 
-    @Get(":name")
-    @UseGuards(AuthGuard)
-    public async getVersionedTemplate(@Param("name") name: string, @Query("v") version: number) {
-        console.log(name, version);
-        return await Template.findOneOrFail({
-            where: {
-                name,
-                version,
-            }
-        })
+    @Post("preview")
+    @Requires(Privilege.View)
+    public preview(@Body() req: PreviewDto) {
+        return {html: this.emails.render(req.body, req.context ?? {})};
+    }
+
+    @Get(":id")
+    @Requires(Privilege.View)
+    public async getTemplate(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string) {
+        return await findOwned(Template, organizationId, id);
     }
 
     @Post()
-    @UseGuards(AuthGuard)
-    public async createTemplate(@Body() req: TemplateDto) {
-
-        if (await Template.findOne({where: {name: req.name}})) {
-            throw new HttpException("Template with this name already exists. Please duplicate to create a new version", 400);
+    @Requires(Privilege.Manage)
+    public async createTemplate(@OrgId() organizationId: string, @Body() req: TemplateDto) {
+        if (await Template.findOneBy({organizationId, name: req.name})) {
+            throw new ConflictException("Template with this name already exists. Please duplicate to create a new version");
         }
-
-        const template = new Template();
-        template.body = req.body;
-        template.name = req.name;
-        await template.save();
-        return template;
+        this.emails.assertValidTemplate(req.body);
+        return await Template.create({organizationId, name: req.name, body: req.body, version: 1}).save();
     }
 
     @Post(":id/duplicate")
-    @UseGuards(AuthGuard)
-    public async duplicateTemplate(@Param("id") id: string) {
-        const template = await Template.findOneOrFail(id);
-        const templateCopy = new Template();
-        templateCopy.body = template.body;
-        templateCopy.name = template.name;
-        templateCopy.version = template.version + 1;
-        await templateCopy.save();
-        return templateCopy;
+    @Requires(Privilege.Manage)
+    public async duplicateTemplate(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string) {
+        const template = await findOwned(Template, organizationId, id);
+        const latest = await Template.findOne({where: {organizationId, name: template.name}, order: {version: 'DESC'}});
+        return await Template.create({
+            organizationId,
+            name: template.name,
+            body: template.body,
+            version: (latest?.version ?? template.version) + 1,
+        }).save();
     }
 
     @Put(":id")
-    @UseGuards(AuthGuard)
-    public async updateTemplate(@Param("id") id: string, @Body() req: TemplateDto) {
-        const template = await Template.findOneOrFail(id);
+    @Requires(Privilege.Manage)
+    public async updateTemplate(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string, @Body() req: TemplateBodyDto) {
+        const template = await findOwned(Template, organizationId, id);
+        this.emails.assertValidTemplate(req.body);
         template.body = req.body;
-        await template.save();
-        return template;
+        return await template.save();
     }
 
     @Delete(":id")
-    @UseGuards(AuthGuard)
-    public async removeTemplate(@Param("id") id: string) {
-        const template = await Template.findOneOrFail(id);
-        await template.remove();
+    @Requires(Privilege.Manage)
+    public async removeTemplate(@OrgId() organizationId: string, @Param("id", ParseUUIDPipe) id: string) {
+        await (await findOwned(Template, organizationId, id)).remove();
     }
 }

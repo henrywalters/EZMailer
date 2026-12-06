@@ -1,41 +1,36 @@
 import { Controller, Get, Param, Res } from "@nestjs/common";
-import * as Jimp from 'jimp';
-import { EmailRequest } from "src/entities/emailRequest.entity";
-import { WebHookType } from "src/entities/webhook.entity";
-import { EmailService } from "src/services/email.service";
+import { ApiExcludeController } from "@nestjs/swagger";
+import { Response } from "express";
+import { Public } from "../auth/context";
+import { EmailRequest } from "../entities/emailRequest.entity";
+import { WebHookType } from "../entities/webhook.entity";
+import { EmailService } from "../services/email.service";
 
+const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+@Public()
+@ApiExcludeController()
 @Controller("tracking")
 export class TrackingController {
 
     constructor(private readonly emails: EmailService) {}
 
     @Get(":id")
-    public async getTrackingImage(@Param("id") id: string, @Res() response) {
-        console.log("TRACKING " + id);
+    public async getTrackingImage(@Param("id") id: string, @Res() response: Response) {
+        response.set({'content-type': 'image/png', 'cache-control': 'no-store'}).send(PIXEL);
 
-        const email = await EmailRequest.findOne(id);
-
-        if (email) {
-            const timestamp = new Date();
-            if (!email.firstOpenedAt) {
-                email.firstOpenedAt = timestamp;
-            }
-            email.lastOpenedAt = timestamp;
-            await email.save();
+        if (!UUID_PATTERN.test(id)) {
+            return;
         }
 
+        const email = await EmailRequest.findOne({where: {id}, relations: {sender: {domain: true}}});
+        if (!email) {
+            return;
+        }
+
+        const timestamp = new Date();
+        await EmailRequest.update({id}, {firstOpenedAt: email.firstOpenedAt ?? timestamp, lastOpenedAt: timestamp});
         await this.emails.processWebHooks(WebHookType.EmailOpened, email);
-
-        // Return a valid 1x1 pixel PNG to spoof email clients
-
-        const image = new Jimp(1, 1, (err, image) => {
-            image.setPixelColor(0xFFFFFFFF, 0, 0);
-        });
-
-        response.setHeader("content-type", "image/png");
-        response.setHeader("content-disposition", id);
-        image.getBuffer(Jimp.MIME_PNG, (err, buffer) => {
-            response.send(buffer);
-        })
     }
 }
